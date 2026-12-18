@@ -38,6 +38,7 @@ from .const import (
     REGION_CN,
     X_APPLICATION_ID,
 )
+from .still import ezviz_refusal  # LOCAL PATCH (ax-home; PATCH-NOTES.md): where the EZVIZ token may go
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -483,7 +484,7 @@ class HomerunApiClient:
             raise
         except Exception as err:
             self.last_stream_error = f"HomeRun ezToken 获取或解密失败: {err}"
-            _LOGGER.warning("Could not fetch or decrypt Ezviz token: %s", err)
+            _LOGGER.warning("Could not fetch or decrypt Ezviz token: %s", type(err).__name__)  # LOCAL PATCH: class only, see PATCH-NOTES.md
             return {}
 
     async def async_get_ezviz_live_url(
@@ -508,6 +509,13 @@ class HomerunApiClient:
         parsed = urlsplit(domain if "://" in domain else f"https://{domain}")
         api_base = urlunsplit((parsed.scheme or "https", parsed.netloc, "", "", ""))
         url = f"{api_base.rstrip('/')}/api/lapp/v2/live/address/get"
+        # LOCAL PATCH (ax-home, 2026-11-23; PATCH-NOTES.md): the POST below carries the
+        # EZVIZ access token to a host taken from HomeRun's answer (ysDomain); it is sent
+        # only to HTTPS on ys7.com (still.EZVIZ_DOMAIN), and no redirect is followed with it.
+        if (refused := ezviz_refusal(url)) is not None:
+            self.last_stream_error = f"萤石接口地址不在萤石的域名内（{refused}），未发送 token"
+            _LOGGER.warning("EZVIZ API address refused (%s); the token was not sent", refused)
+            return None
         session = await self._get_session()
 
         is_playback = start_time is not None and stop_time is not None
@@ -542,7 +550,10 @@ class HomerunApiClient:
                     url,
                     data=form,
                     timeout=aiohttp.ClientTimeout(total=15),
+                    allow_redirects=False,  # LOCAL PATCH: a 307/308 would re-send the token
                 ) as resp:
+                    if 300 <= resp.status < 400:  # LOCAL PATCH: answered, not followed
+                        raise ValueError(f"EZVIZ API redirect (HTTP {resp.status}) not followed")
                     payload = await resp.json(content_type=None)
                 if str(payload.get("code")) == "200":
                     data = payload.get("data") or {}

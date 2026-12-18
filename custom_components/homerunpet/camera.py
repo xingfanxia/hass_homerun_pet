@@ -12,16 +12,26 @@ from homeassistant.components.camera import (
     CameraEntityFeature,
 )
 from homeassistant.components.camera.const import StreamType
+from homeassistant.components.ffmpeg import get_ffmpeg_manager
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import CAMERA_CATEGORIES, DOMAIN
 from .coordinator import HomerunDataUpdateCoordinator
 from .entity import HomerunBaseEntity
 from .homerun_api import HomerunApiError, camera_serial_from_device, is_camera_device
+from .still import StillCapture
 
 _LOGGER = logging.getLogger(__name__)
+
+# LOCAL PATCH (ax-home, 2026-11-23; PATCH-NOTES.md beside this file): a still taken
+# from the camera's own live stream when there is no cover picture, on request only
+# (nothing polls). still.py fetches the media over verified HTTPS and decodes it with
+# its own ffmpeg subprocess fed on stdin. The per-camera state lives in hass.data under
+# this key, {device serial: StillCapture}, not on the entity, so it outlives a reload.
+_STILLS = f"{DOMAIN}_stills"
 
 
 async def async_setup_entry(
@@ -68,6 +78,11 @@ class HomerunCamera(HomerunBaseEntity, Camera):
         self._attr_name = "摄像头实时画面"
         self._attr_icon = "mdi:cctv"
         self._cached_image: Optional[bytes] = None
+        # LOCAL PATCH: True from the start of this entity's removal (HA runs async_on_remove
+        # callbacks first, before async_will_remove_from_hass). An MJPEG connection HA keeps
+        # open goes on calling this entity's async_camera_image until it answers None.
+        self._still_removed = False
+        self.async_on_remove(self._still_mark_removed)
 
     @property
     def use_stream_for_stills(self) -> bool:
@@ -117,6 +132,8 @@ class HomerunCamera(HomerunBaseEntity, Camera):
         self, width: Optional[int] = None, height: Optional[int] = None
     ) -> Optional[bytes]:
         """Return bytes of camera image or snapshot."""
+        if self._still_removed:  # LOCAL PATCH: None ends an MJPEG connection to a removed entity
+            return None
         if self._cached_image:
             return self._cached_image
 
@@ -131,6 +148,13 @@ class HomerunCamera(HomerunBaseEntity, Camera):
             except Exception as err:
                 _LOGGER.debug("Failed to fetch camera snapshot for %s: %s", self.serial, err)
 
+        # LOCAL PATCH: no cover picture, so a frame of the camera's own live stream; and
+        # None, not the placeholder, once this entity is being removed (also mid-capture)
+        if still := await self._async_stream_still():
+            return still
+        if self._still_removed:
+            return None
+
         # Fast fallback 1x1 JPEG so HA /api/camera_proxy never blocks or raises HTTP 500
         return (
             b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x01\x00H\x00H\x00\x00\xff\xdb\x00C\x00"
@@ -140,6 +164,42 @@ class HomerunCamera(HomerunBaseEntity, Camera):
             b"\x01\x01\x01\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x01\x02\x03\x04\x05\x06\x07"
             b"\x08\t\n\x0b\xff\xda\x00\x08\x01\x01\x00\x00?\x00\xbf\x00\xff\xd9"
         )
+
+    async def _async_stream_still(self) -> Optional[bytes]:
+        """LOCAL PATCH: a recent frame of the live stream, or None (the placeholder).
+
+        Timing, sharing and back-off are StillCapture's (still.py); the media is fetched
+        with Home Assistant's shared session, which verifies certificates and host names.
+        A removed entity (``_still_removed``) never starts a capture.
+        """
+        if self._still_removed or not self.available:
+            return None
+        capture = self.hass.data.setdefault(_STILLS, {}).setdefault(self.serial, StillCapture())
+        return await capture.async_image(
+            resolve=self._async_still_source,
+            session=async_get_clientsession(self.hass),
+            binary=get_ffmpeg_manager(self.hass).binary,
+            spawn=lambda coro: self.hass.async_create_background_task(
+                coro, f"homerunpet still {self.entity_id}"
+            ),
+            label=self.entity_id,
+        )
+
+    async def _async_still_source(self) -> Optional[str]:
+        """LOCAL PATCH: the plain HLS address (go2rtc's form "ffmpeg:<url>#video=…")."""
+        source = (await self.stream_source() or "").removeprefix("ffmpeg:")
+        return source.split("#", 1)[0] or None
+
+    def _still_mark_removed(self) -> None:
+        """LOCAL PATCH: from now on this entity answers None and starts no capture."""
+        self._still_removed = True
+
+    async def async_will_remove_from_hass(self) -> None:
+        """LOCAL PATCH: end this camera's capture in flight (decoder killed and reaped)."""
+        self._still_mark_removed()  # set already by the on-remove callback; again, should HA skip it
+        await super().async_will_remove_from_hass()
+        if capture := self.hass.data.get(_STILLS, {}).get(self.serial):
+            await capture.async_stop()
 
     @property
     def is_on(self) -> bool:
