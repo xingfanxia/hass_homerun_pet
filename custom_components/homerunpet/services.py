@@ -1,6 +1,7 @@
 """Read-only services for the Homerunpet integration."""
 from __future__ import annotations
 
+import datetime
 import logging
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -37,6 +38,14 @@ from .homerun_api import (
 
 _LOGGER = logging.getLogger(__name__)
 
+# LOCAL PATCH (ax-home CAT-2): what the cloud recorded about the pets, for the home's own recognition. Read-only, on the
+# integration's own login (a second login of the account would end this one).
+SERVICE_GET_PET_EVENTS = "get_pet_events"
+SERVICE_GET_PET_EVENTS_SCHEMA = vol.Schema({vol.Required("date"): cv.date})
+SERVICE_GET_PET_EVENT_PICTURE = "get_pet_event_picture"
+SERVICE_GET_PET_EVENT_PICTURE_SCHEMA = vol.Schema({vol.Required("storage_id"): cv.string})
+PET_EVENTS_LIMIT = 300
+
 SERVICE_GET_YS7_CREDENTIALS_SCHEMA = vol.Schema(
     {
         vol.Optional(ATTR_DEVICE_ID): vol.Any(cv.string, [cv.string]),
@@ -63,14 +72,37 @@ def async_setup_services(hass: HomeAssistant) -> None:
         supports_response=SupportsResponse.ONLY,
     )
 
+    # LOCAL PATCH (ax-home CAT-2)
+    async def _handle_get_pet_events(call: ServiceCall) -> ServiceResponse:
+        return await async_get_pet_events(hass, call.data["date"])
+
+    async def _handle_get_pet_event_picture(call: ServiceCall) -> ServiceResponse:
+        return await async_get_pet_event_picture(hass, call.data["storage_id"])
+
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_GET_PET_EVENTS,
+        _handle_get_pet_events,
+        schema=SERVICE_GET_PET_EVENTS_SCHEMA,
+        supports_response=SupportsResponse.ONLY,
+    )
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_GET_PET_EVENT_PICTURE,
+        _handle_get_pet_event_picture,
+        schema=SERVICE_GET_PET_EVENT_PICTURE_SCHEMA,
+        supports_response=SupportsResponse.ONLY,
+    )
+
 
 @callback
 def async_unload_services(hass: HomeAssistant) -> None:
     """Remove domain services when the last config entry unloads."""
     if hass.data.get(DOMAIN):
         return
-    if hass.services.has_service(DOMAIN, SERVICE_GET_YS7_CREDENTIALS):
-        hass.services.async_remove(DOMAIN, SERVICE_GET_YS7_CREDENTIALS)
+    for service in (SERVICE_GET_YS7_CREDENTIALS, SERVICE_GET_PET_EVENTS, SERVICE_GET_PET_EVENT_PICTURE):
+        if hass.services.has_service(DOMAIN, service):
+            hass.services.async_remove(DOMAIN, service)
 
 
 def _coordinators(hass: HomeAssistant) -> List[HomerunDataUpdateCoordinator]:
@@ -231,3 +263,88 @@ async def async_get_ys7_credentials(
         payload.get("ys_domain"),
     )
     return payload
+
+
+# LOCAL PATCH (ax-home CAT-2), to the end of the file
+def _pet_event(category: str, item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """One record of the cloud, without serials: what happened, when, the weights, the picture's id, the cloud's own guess."""
+    data = (item.get("body") or {}).get("data") or {}
+    kinds: List[str] = []
+    weights: List[Dict[str, int]] = []
+    names: List[str] = []
+    portions = 0
+    for child in data.get("children") or []:
+        kind = str(child.get("title") or "").rsplit("_", 1)[-1]
+        values = child.get("data") or {}
+        kinds.append(kind)
+        try:
+            if kind == "ToiletData":
+                weights.append({"grams": int(values["y"]), "seconds": int(values.get("x") or 0)})
+            elif kind.startswith("successfullyProduced"):
+                portions += int(values.get("x") or 0)
+        except (KeyError, TypeError, ValueError):
+            _LOGGER.debug("Unreadable %s in a pet event", kind)
+        names += [str(pet.get("nikename")) for pet in child.get("petList") or [] if pet.get("nikename")]
+    if item.get("id") is None:
+        return None
+    return {
+        "id": str(item["id"]),
+        "device": category,
+        "time": str(item.get("time") or ""),
+        "start": data.get("startEventTime"),
+        "end": data.get("endEventTime"),
+        "kinds": kinds,
+        "weights": weights,
+        "portions": portions,
+        "names": names,
+        "storage_id": (data.get("video") or {}).get("storageId") or None,
+    }
+
+
+async def _pet_request(hass: HomeAssistant, endpoint: str, params: Dict[str, Any]) -> Any:
+    """A read of the cloud on the integration's login; a failure is an error, never an empty answer."""
+    coordinators = _coordinators(hass)
+    if not coordinators:
+        raise HomeAssistantError("霍曼宠物集成尚未就绪")
+    coordinator = coordinators[0]
+    try:
+        try:
+            return await coordinator.client._request_legacy(endpoint, params)
+        except HomerunAuthError:
+            await coordinator._async_reauth()
+            return await coordinator.client._request_legacy(endpoint, params)
+    except HomerunError as err:
+        raise HomeAssistantError(f"霍曼云端没有回答: {type(err).__name__}") from err
+
+
+async def async_get_pet_events(hass: HomeAssistant, day: datetime.date) -> ServiceResponse:
+    """The records of the feeder, the fountain and the litter box of one local day, newest first in each."""
+    coordinators = _coordinators(hass)
+    if not coordinators or not coordinators[0].data:
+        raise HomeAssistantError("霍曼宠物集成尚未就绪")
+    events: List[Dict[str, Any]] = []
+    devices: List[Dict[str, Any]] = []
+    for serial, row in coordinators[0].data.items():
+        name = str((row.get("device") or {}).get("deviceName") or "")
+        category = "litter" if "砂" in name else "feeder" if "喂食" in name else "fountain" if "饮水" in name else None
+        if category is None:
+            continue
+        answer = await _pet_request(
+            hass,
+            "/app/v2/devicesDynamic/list",
+            {"deviceSerial": serial, "doDate": day.isoformat(), "page": 1, "limit": PET_EVENTS_LIMIT},
+        )
+        items = answer.get("list") if isinstance(answer, dict) else None
+        if not isinstance(items, list):
+            raise HomeAssistantError("霍曼云端的记录读不懂")
+        events += [event for event in (_pet_event(category, item) for item in items) if event]
+        devices.append({"device": category, "total": answer.get("total"), "listed": len(items)})
+    return {"date": day.isoformat(), "devices": devices, "events": events}
+
+
+async def async_get_pet_event_picture(hass: HomeAssistant, storage_id: str) -> ServiceResponse:
+    """The short-lived address of one record's picture; null when the cloud has none."""
+    answer = await _pet_request(
+        hass, "/app/v1/devicesCloudStorage/storageDownloadUrl", {"storageId": storage_id}
+    )
+    return {"url": (answer.get("url") if isinstance(answer, dict) else None) or None}

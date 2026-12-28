@@ -23,3 +23,24 @@ get_ys7_credentials:
       example: C12345678
       selector:
         text:
+
+get_pet_events:
+  name: Get pet events
+  description: The feeder's, the fountain's and the litter box's records of one day, with weights. Read-only.
+  fields:
+    date:
+      name: Date
+      description: The local day.
+      required: true
+      selector:
+        date:
+get_pet_event_picture:
+  name: Get a pet event's picture
+  description: A short-lived address of the picture of one record. Read-only.
+  fields:
+    storage_id:
+      name: Storage id
+      description: storage_id of a record from get_pet_events.
+      required: true
+      selector:
+        text:

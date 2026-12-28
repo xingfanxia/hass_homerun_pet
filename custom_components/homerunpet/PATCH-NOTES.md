@@ -196,6 +196,14 @@ against upstream.
    149 bytes, and `docker exec homeassistant ps -o pid,comm | grep -c ffmpeg` is 0 a few
    seconds later (go2rtc's own ffmpeg only while someone watches live).
 
+## Two read-only services (2026-12-28)
+
+`services.py`, `services.yaml`: `homerunpet.get_pet_events {date}` answers one day's records of every
+device (what the app's 宠物动态 lists: kinds, start and end, weights, portions, the picture's id), and
+`homerunpet.get_pet_event_picture {storage_id}` the picture's signed address. Both use the session the
+integration already holds and change nothing on the devices. Fetch the address without a
+`content-type` header: it is signed without one and answers 403 otherwise.
+
 ## Roll back
 
 To the second version: copy the four files of `ha-before-3/` here, restart Home Assistant once.
